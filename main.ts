@@ -2,6 +2,7 @@
 // Copies entry.png to MAKEFUN_OUTPUT_DIR (default /output) deterministically
 // using Node 22 standard library only, and validates image structure locally.
 
+import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -36,6 +37,7 @@ type ValidationReport = {
   bytes: number;
   width: number;
   height: number;
+  sha256: string;
   errors: string[];
 };
 
@@ -57,13 +59,24 @@ function isPngSignature(buf: Uint8Array): boolean {
 
 function parsePngDimensions(
   buf: Uint8Array,
-): { width: number; height: number; complete: boolean; checksumOk: boolean } | null {
+): {
+  width: number;
+  height: number;
+  bitDepth: number;
+  colorType: number;
+  validIhdrFlags: boolean;
+  complete: boolean;
+  checksumOk: boolean;
+} | null {
   if (!isPngSignature(buf) || buf.length < 33) return null;
   const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
 
   let pos = 8;
   let width = 0;
   let height = 0;
+  let bitDepth = 0;
+  let colorType = 0;
+  let validIhdrFlags = false;
   let hasIhdr = false;
   let hasIdat = false;
   let hasIend = false;
@@ -90,6 +103,12 @@ function parsePngDimensions(
       if (tag !== 'IHDR' || chunkLen !== 13) return null;
       width = u32be(view, pos + 8);
       height = u32be(view, pos + 12);
+      bitDepth = buf[pos + 16]!;
+      colorType = buf[pos + 17]!;
+      const compression = buf[pos + 18]!;
+      const filter = buf[pos + 19]!;
+      const interlace = buf[pos + 20]!;
+      validIhdrFlags = compression === 0 && filter === 0 && (interlace === 0 || interlace === 1);
       hasIhdr = true;
     } else if (tag === 'IDAT') {
       hasIdat = true;
@@ -105,6 +124,9 @@ function parsePngDimensions(
   return {
     width,
     height,
+    bitDepth,
+    colorType,
+    validIhdrFlags,
     complete: hasIhdr && hasIdat && hasIend && pos === buf.length,
     checksumOk,
   };
@@ -154,10 +176,26 @@ function parseJpegDimensions(buf: Uint8Array): { width: number; height: number; 
   return null;
 }
 
+function isValidPngColorBitDepth(colorType: number, bitDepth: number): boolean {
+  switch (colorType) {
+    case 0:
+      return bitDepth === 1 || bitDepth === 2 || bitDepth === 4 || bitDepth === 8 || bitDepth === 16;
+    case 2:
+    case 4:
+    case 6:
+      return bitDepth === 8 || bitDepth === 16;
+    case 3:
+      return bitDepth === 1 || bitDepth === 2 || bitDepth === 4 || bitDepth === 8;
+    default:
+      return false;
+  }
+}
+
 function auditEntryImage(raw: Uint8Array): ValidationReport {
   const errors: string[] = [];
+  const sha256 = createHash('sha256').update(raw).digest('hex');
   if (raw.byteLength === 0) {
-    return { ok: false, kind: 'unknown', bytes: 0, width: 0, height: 0, errors: ['Empty image file'] };
+    return { ok: false, kind: 'unknown', bytes: 0, width: 0, height: 0, sha256, errors: ['Empty image file'] };
   }
   if (raw.byteLength > SIZE_CAP_BYTES) {
     errors.push(`File size ${raw.byteLength} exceeds ${SIZE_CAP_BYTES} bytes`);
@@ -167,10 +205,22 @@ function auditEntryImage(raw: Uint8Array): ValidationReport {
   if (png) {
     if (!png.complete) errors.push('PNG chunk stream is truncated or missing IEND/IDAT');
     if (!png.checksumOk) errors.push('PNG chunk failed CRC-32 checksum check');
+    if (!png.validIhdrFlags) errors.push('PNG IHDR compression, filter, or interlace flag is invalid');
+    if (!isValidPngColorBitDepth(png.colorType, png.bitDepth)) {
+      errors.push(`PNG colorType=${png.colorType} / bitDepth=${png.bitDepth} violates RFC 2083`);
+    }
     if (png.width < 1 || png.height < 1 || png.width > PIXEL_CAP || png.height > PIXEL_CAP) {
       errors.push(`PNG size ${png.width}x${png.height} outside 1..${PIXEL_CAP}`);
     }
-    return { ok: errors.length === 0, kind: 'png', bytes: raw.byteLength, width: png.width, height: png.height, errors };
+    return {
+      ok: errors.length === 0,
+      kind: 'png',
+      bytes: raw.byteLength,
+      width: png.width,
+      height: png.height,
+      sha256,
+      errors,
+    };
   }
 
   const jpg = parseJpegDimensions(raw);
@@ -179,11 +229,19 @@ function auditEntryImage(raw: Uint8Array): ValidationReport {
     if (jpg.width < 1 || jpg.height < 1 || jpg.width > PIXEL_CAP || jpg.height > PIXEL_CAP) {
       errors.push(`JPEG size ${jpg.width}x${jpg.height} outside 1..${PIXEL_CAP}`);
     }
-    return { ok: errors.length === 0, kind: 'jpeg', bytes: raw.byteLength, width: jpg.width, height: jpg.height, errors };
+    return {
+      ok: errors.length === 0,
+      kind: 'jpeg',
+      bytes: raw.byteLength,
+      width: jpg.width,
+      height: jpg.height,
+      sha256,
+      errors,
+    };
   }
 
   errors.push('Unrecognized image format (expected whole PNG or JPEG)');
-  return { ok: false, kind: 'unknown', bytes: raw.byteLength, width: 0, height: 0, errors };
+  return { ok: false, kind: 'unknown', bytes: raw.byteLength, width: 0, height: 0, sha256, errors };
 }
 
 function run(): void {
@@ -193,15 +251,17 @@ function run(): void {
   const destFile = resolve(destDir, 'entry.png');
 
   const payload = readFileSync(inputFile);
-  mkdirSync(destDir, { recursive: true });
-  writeFileSync(destFile, payload);
-
   const report = auditEntryImage(payload);
   if (!report.ok) {
     for (const err of report.errors) {
       console.error(`news-image-20261204 validation error: ${err}`);
     }
+    process.exitCode = 1;
+    return;
   }
+
+  mkdirSync(destDir, { recursive: true });
+  writeFileSync(destFile, payload);
 }
 
 run();
